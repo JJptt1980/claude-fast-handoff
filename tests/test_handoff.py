@@ -106,6 +106,32 @@ class T(unittest.TestCase):
         self.assertLess(len(out), 10000)  # 官方上限，超過會被截成檔案
         self.assertIn("第29句", out)
 
+    def test_second_handoff_keeps_first_words(self):
+        self.run_("save", SID, stdin=NOTE)
+        self.clear(SID, OTHER)
+        self.log = f"{self.cfg}/projects/p/{OTHER}.jsonl"
+        self.add(entry("字要大一點"))
+        self.assertIn("太刺眼", self.run_("words", OTHER)[1])
+        self.assertEqual(self.run_("save", OTHER, stdin=NOTE)[0], 0, "前一段的原話要能繼續帶")
+        self.assertIn("標題不要用紅色", self.clear(OTHER))
+
+    def test_missed_rule_is_added(self):
+        self.add(entry("以後都不准放花生"), entry("今天天氣不錯"))
+        self.run_("save", SID, stdin=NOTE)
+        out = self.clear(SID)
+        self.assertIn("以後都不准放花生", out)
+        self.assertNotIn("天氣", out)
+        self.assertNotIn("太刺眼", out, "交接已經引用的不重複")
+
+    def test_missed_rules_say_what_is_left_out(self):
+        self.add(*[entry(f"以後第{i}條" + "規" * 190) for i in range(20)])
+        big = NOTE + "字" * (4990 - len(NOTE))
+        self.run_("save", SID, stdin=big)
+        self.add(*[entry(f"第{i}句" + "話" * 700, time.time() + 5) for i in range(30)])
+        out = self.clear(SID)
+        self.assertIn("放不下，還有", out)
+        self.assertLess(len(out), 10000)
+
     def test_take(self):
         self.run_("save", SID, stdin=NOTE)
         self.assertIn("改標題", self.run_("take")[1])

@@ -17,12 +17,14 @@ import time
 
 LIMIT = 5000        # 交接檔字數上限
 SINCE_LIMIT = 3000  # 交接寫好之後補上的原話，最多幾個字
+RULES_LIMIT = 1000  # 交接漏寫、但聽起來像規矩的原話，最多補幾個字
 WORDS_LIMIT = 12000  # words 一次印幾個字，全部的另存 words.md
 REMIND_AT = 150_000  # 對話到幾個 token 提醒一次，環境變數 FAST_HANDOFF_AT 可改，0＝不提醒
 
 CONFIG = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
 STORE = os.path.expanduser(os.environ.get("FAST_HANDOFF_DIR") or "~/.fast-handoff")
 HERE = os.path.abspath(__file__)
+RULE = re.compile(r"以後|一律|不准|不要|不可以|不能|禁止|每次|都要|記得|\b(?:always|never|don't|do not|must)\b", re.I)
 SKIP = re.compile(r"<system-reminder>.*?</system-reminder>|<task-notification>.*?</task-notification>"
                   r"|<local-command-\w+>.*?</local-command-\w+>", re.S)
 
@@ -114,6 +116,15 @@ def his_words(path):
     return out
 
 
+def all_words(sid, path):
+    """連續換手時，前幾段的原話也算：接手時存在 past.json"""
+    try:
+        past = [tuple(w) for w in json.loads(read(box(sid, "past.json"), "[]"))]
+    except ValueError:
+        past = []
+    return past + his_words(path)
+
+
 def show(words, budget, each):
     """新的優先，印到字數用完；回傳（印出來的字, 省略幾句）"""
     keep, used = [], 0
@@ -121,10 +132,10 @@ def show(words, budget, each):
         text = " ".join(text.split())
         if len(text) > each:
             text = text[:each] + "…（後面省略）"
-        used += len(text) + 9
+        used += len(text) + 15
         if used > budget:
             break
-        keep.append(time.strftime("- %H:%M ", time.localtime(at)) + text)
+        keep.append(time.strftime("- %m-%d %H:%M ", time.localtime(at)) + text)
     return "\n".join(reversed(keep)), len(words) - len(keep)
 
 
@@ -164,11 +175,11 @@ def cmd_words(args):
     path = transcript(sid)
     if not path:
         die("找不到這個對話的紀錄檔")
-    words = his_words(path)
+    words = all_words(sid, path)
     write(box(sid, "words.md"), "".join(
         time.strftime("## %m-%d %H:%M\n", time.localtime(at)) + t + "\n\n" for at, t in words))
     text, left = show(words, WORDS_LIMIT, 600)
-    print(f"使用者在這個對話講了 {len(words)} 則" + (f"，先列最新的，前面 {left} 則" if left else "，") + f"全文在 {box(sid, 'words.md')}")
+    print(f"使用者講了 {len(words)} 則（含前幾次換手前的）" + (f"，先列最新的，前面 {left} 則" if left else "，") + f"全文在 {box(sid, 'words.md')}")
     print(text)
 
 
@@ -179,7 +190,7 @@ def cmd_check(args):
         die("找不到這個對話的紀錄檔")
     note = read(box(sid, "note.md"))
     meta = box(sid, "meta.json")
-    bad = problems(note, his_words(path)) if note.strip() else ["還沒有交接檔"]
+    bad = problems(note, all_words(sid, path)) if note.strip() else ["還沒有交接檔"]
     if bad:
         if os.path.exists(meta):
             os.remove(meta)  # 沒過就不能被接走
@@ -196,7 +207,7 @@ def cmd_save(args):
     path = transcript(sid)
     write(box(sid, "note.md"), sys.stdin.buffer.read().decode("utf-8", "replace").strip() + "\n")
     if path and not os.path.exists(box(sid, "words.md")):
-        write(box(sid, "words.md"), "".join(t + "\n\n" for _, t in his_words(path)))
+        write(box(sid, "words.md"), "".join(t + "\n\n" for _, t in all_words(sid, path)))
     cmd_check([sid])
 
 
@@ -207,16 +218,28 @@ def meta_of(sid):
         return {}
 
 
-def deliver(sid):
+def deliver(sid, new=""):
     """交接＋寫好之後他又講的話。拿走一次就標記，不會在下次清空又跑出來。"""
     meta, note = meta_of(sid), read(box(sid, "note.md"))
     if not meta or meta.get("taken") or not note.strip():
         return ""
-    later = [w for w in his_words(meta.get("transcript", "")) if w[0] > meta["ready"]]
+    words = all_words(sid, meta.get("transcript", ""))
+    if new and new != sid:
+        write(box(new, "past.json"), json.dumps(words, ensure_ascii=False))
+    later = [w for w in words if w[0] > meta["ready"]]
+    quoted = ["".join(q.split()) for q in re.findall(r"「(.+?)」\s*→", section(note, "原話") or "")]
+    missed = [w for w in words if w[0] <= meta["ready"] and RULE.search(w[1])
+              and not any(q in "".join(w[1].split()) for q in quoted)]
     text, left = show(later, SINCE_LIMIT, 600)
     out = ["【交接】你接手上一段對話，使用者沒有換人，也不想重講一次。",
-           "第一句直接回答他問的，不要先報進度、不要先開檔案或重讀舊紀錄。交接是當時的狀況，等真的要動手改東西，才先看一次現況。",
+           "交接寫得到的，第一句直接回答，不要先報進度、不要重讀舊紀錄。要動手改東西才先看一次現況。",
+           "他問「為什麼」「怎麼會」「某件事怎麼了」而交接沒寫答案時，先說還沒查到，查了再答，不准先給猜的。",
+           time.strftime("交接寫於 %m-%d %H:%M，", time.localtime(meta["ready"])) + "別處送來的回報如果比這個早，以交接為準。",
            "交接沒寫到的就說不確定，再去查他的原話全文：" + box(sid, "words.md"), "", note.strip()]
+    if missed:
+        text2, left2 = show(missed, RULES_LIMIT, 200)
+        out += ["", "## 交接沒寫到、但聽起來像規矩的原話（程式挑的，可能只講那一次；改口過的以最新為準"
+                + (f"；放不下，還有 {left2} 則在原話全文" if left2 else "") + "）", text2]
     if later:
         out += ["", f"## 交接寫好之後他又講的（{len(later)} 則" + (f"，太長，較早的 {left} 則沒列" if left else "")
                 + "；這段時間 Claude 做了什麼沒有記到，要先查）", text]
@@ -234,7 +257,7 @@ def cmd_take(args):
         m = meta_of(sid)
         if m and not m.get("taken") and m.get("cwd") == cwd:
             ready.append((m["ready"], sid))
-    print(deliver(max(ready)[1]) if ready else "這個資料夾沒有等著接的交接")
+    print(deliver(max(ready)[1], os.environ.get("CLAUDE_CODE_SESSION_ID", "")) if ready else "這個資料夾沒有等著接的交接")
 
 
 def tokens(path):
@@ -274,7 +297,7 @@ def cmd_hook(args):
             if len(old) == 2:
                 os.remove(last)
                 if time.time() - float(old[1]) < 30:
-                    text = deliver(old[0])
+                    text = deliver(old[0], sid)
                     if text:
                         print(json.dumps({"systemMessage": "交接接上了，直接問。", "hookSpecificOutput": {
                             "hookEventName": "SessionStart", "additionalContext": text}}, ensure_ascii=False))
